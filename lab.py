@@ -15,7 +15,7 @@ ROOT=Path(__file__).resolve().parent
 ASSETS=v8.ASSETS; H=3600; DAY=24*H; HORIZON=72*H
 FEE=.0025; SLIP=.001; CAP=.2; BUFFER=.0025
 VARIANTS={'V9 funding + OI':(2,False),'V10 delayed regime':(26,True),'Price-only control':(None,False)}
-POLICY='v11.0-frozen-2026-12-04'; MIN_FORWARD=90*DAY
+POLICY='v11.1-coinmetrics-2026-12-04'; MIN_FORWARD=90*DAY
 NOW=lambda:int(time.time())
 
 def ts(t): return pd.Timestamp(t,unit='s',tz='UTC')
@@ -84,7 +84,7 @@ def get_json(host,route,params=None):
         time.sleep(2**i)
     raise RuntimeError(f'{urlsplit(host).hostname}: {type(err).__name__}')
 
-COIN='https://api.exchange.coinbase.com'; BIN='https://fapi.binance.com'
+COIN='https://api.exchange.coinbase.com'; CM='https://community-api.coinmetrics.io'
 def fetch_spot(c,a,now,get=get_json):
     last=c.execute('SELECT max(t) FROM spot WHERE asset=?',(a,)).fetchone()[0]; stop=now//H*H; start=last+H
     # Bound catch-up to 30 days per cycle. Missing candles are not inserted/fabricated.
@@ -120,25 +120,61 @@ def fetch_spot(c,a,now,get=get_json):
         start=end
         if start<stop: time.sleep(.15)
 
+def cm_rows(a,kind,now,get=get_json):
+    """Independent vendor's documented public research feed; no exchange API or proxy."""
+    market='binance-'+a.split('-')[0]+'USDT-future'
+    route='/v4/timeseries/'+('market-funding-rates' if kind=='funding_rate' else 'market-openinterest')
+    # Community data is documented as the most recent 24h only. Poll an overlapping 23h.
+    start=now-23*H
+    params={'markets':market,'start_time':ts(start).isoformat(),'end_time':ts(now).isoformat(),'page_size':1000,'format':'json'}
+    raw=get(CM,route,params); seen=NOW()
+    if not isinstance(raw,dict) or not isinstance(raw.get('data'),list) or raw.get('next_page_token') or raw.get('next_page_url'):
+        raise ValueError('Coin Metrics response invalid or unexpectedly paginated')
+    rows={}
+    for r in raw['data']:
+        if r.get('market')!=market: raise ValueError('Unexpected derivatives market')
+        stamp=pd.Timestamp(r['time'])
+        if stamp.tzinfo is None: raise ValueError('Naive derivatives timestamp')
+        t=stamp.timestamp(); val=float(r['rate' if kind=='funding_rate' else 'contract_count'])
+        if not math.isfinite(val) or (kind=='open_interest' and val<=0): raise ValueError('Invalid derivatives value')
+        if not start<=t<=now: continue
+        # Keep the same daily sampling policy as the archived OI data. Do not substitute USD notional.
+        if kind=='open_interest' and t%DAY!=22*H: continue
+        row=(a,t,kind,val,seen)
+        if t in rows and rows[t][3]!=val: raise ValueError('Conflicting vendor records')
+        rows[t]=row
+    return list(rows.values())
+
 def fetch_der(c,a,now,get=get_json):
-    symbol=a.split('-')[0]+'USDT'
-    # API OI history only recent ~30 days. Persist daily 22:00 snapshots; old gaps stay missing.
+    if os.getenv('ACCEPT_COINMETRICS_TERMS')!='yes':
+        raise RuntimeError('Coin Metrics research feed disabled until its terms are accepted')
+    errors=[]
     for kind in ('funding_rate','open_interest'):
-        last=c.execute('SELECT max(t) FROM der WHERE asset=? AND kind=?',(a,kind)).fetchone()[0]
-        start=max(int(last)+1,now-29*DAY)
-        if start>=now: continue
-        route='/fapi/v1/fundingRate' if kind=='funding_rate' else '/futures/data/openInterestHist'
-        while start<now:
-            end=min(start+9*DAY,now); params={'symbol':symbol,'startTime':start*1000,'endTime':end*1000,'limit':500}
-            if kind=='open_interest': params['period']='1h'
-            raw=get(BIN,route,params); seen=NOW(); rows=[]
-            for r in raw:
-                t=int(r['fundingTime' if kind=='funding_rate' else 'timestamp'])/1000
-                val=float(r['fundingRate' if kind=='funding_rate' else 'sumOpenInterest'])
-                if not math.isfinite(val) or (kind=='open_interest' and val<=0): raise ValueError('Invalid derivatives value')
-                if start<=t<=end and (kind!='open_interest' or t%DAY==22*H): rows.append((a,t,kind,val,seen))
+        try:
+            rows=cm_rows(a,kind,now,get)
             with c: c.executemany('INSERT OR IGNORE INTO der VALUES(?,?,?,?,?)',rows)
-            start=end+1
+            # A request can succeed and return empty or stale data: never present that as healthy.
+            latest=c.execute('SELECT max(t) FROM der WHERE asset=? AND kind=? AND seen>0',(a,kind)).fetchone()[0]
+            age=12*H if kind=='funding_rate' else 30*H
+            if latest is None or now-latest>age: raise ValueError(f'{kind}: no recent vendor observation')
+        except Exception as e: errors.append(f'{kind}: {type(e).__name__}: {str(e)[:100]}')
+    if errors: raise RuntimeError('; '.join(errors))
+
+def live_der_ready(c,a,t,lag,observed):
+    # Do not let the source transition contaminate OI ratios or rolling funding features.
+    # Require eight daily OI snapshots and complete funding coverage over the feature window.
+    cutoff=t-lag*H; ix=pd.date_range(ts(cutoff-168*H),ts(cutoff),freq='h')
+    r=pd.read_sql_query('SELECT t,kind,value FROM der WHERE asset=? AND seen>0 AND seen<=? AND t<=? AND t>=? ORDER BY t',c,params=(a,observed,cutoff,cutoff-200*H))
+    for kind,age in [('funding_rate','12h'),('open_interest','30h')]:
+        q=r[r.kind==kind]
+        if q.empty: return False
+        x=pd.Series(q.value.to_numpy(),index=pd.to_datetime(q.t,unit='s',utc=True).round('ms'))
+        if not x.index.is_unique or v9.asof_series(x,ix,'0h',age).isna().any(): return False
+        if kind=='open_interest':
+            last=(cutoff-22*H)//DAY*DAY+22*H
+            expected={last-i*DAY for i in range(8)}
+            if not expected.issubset(set(q.t)): return False
+    return True
 
 def quote(a,get=get_json,clock=NOW):
     r=get(COIN,f'/products/{a}/ticker'); observed=clock(); bid,ask=float(r['bid']),float(r['ask']); traded=epoch(pd.to_datetime(r['time'],utc=True))
@@ -287,9 +323,13 @@ def worker(path,poll=300):
             # An unavailable derivatives feed cannot cause new derivative trades using stale snapshots.
             def safe_predict(conn,t,anchor,observed):
                 result=predictions(conn,t,anchor,observed)
-                if any('fetch_der' in e for e in errors):
-                    for (m,a),v in result.items():
-                        if VARIANTS[m][0] is not None: v.update(score=None,slope=0.,reason='derivatives feed failed; no entry')
+                for (m,a),v in result.items():
+                    lag=VARIANTS[m][0]
+                    if lag is None: continue
+                    if any('fetch_der' in e for e in errors):
+                        v.update(score=None,slope=0.,reason='derivatives feed unavailable; no entry')
+                    elif not live_der_ready(conn,a,t,lag,observed):
+                        v.update(score=None,slope=0.,reason='collecting complete vendor funding/OI lookback; no entry')
                 return result
             qs={a:quote(a) for a in ASSETS}; tick(c,NOW(),qs,safe_predict)
             print(f'{utc(NOW())} paper tick; data errors={len(errors)}',flush=True)
@@ -318,10 +358,11 @@ def render(s):
     def table(headers,rows): return '<div class="scroll"><table><thead><tr>'+''.join('<th>'+esc(x)+'</th>' for x in headers)+'</tr></thead><tbody>'+''.join('<tr>'+''.join('<td>'+esc(x)+'</td>' for x in row)+'</tr>' for row in rows)+'</tbody></table></div>'
     st=s['status']; accounts=s['accounts']; elapsed=max(0,(NOW()-s['first_tick'])/DAY) if s['first_tick'] else 0
     rows=[[a['name'],f"${a['equity']:,.2f}",pct(a['equity']/1000-1),pct(a['drawdown']),a['closed'],f"{a['wins']}/{a['closed']}",f"${a['fees']:.2f}",a['forecasts_scored'],'—' if a['correlation'] is None else f"{a['correlation']:.3f}",pct(a['mae'])] for a in accounts]
-    page='''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="refresh" content="60"><title>V11 Forward lab</title><style>body{background:#0b111a;color:#e5edf8;font:15px system-ui;max-width:1250px;margin:32px auto;padding:0 20px}h1{font-size:30px;margin-bottom:4px}h2{font-size:20px;margin-top:30px}.muted{color:#9baac0}.notice{background:#25241e;border:1px solid #6d5935;padding:16px;border-radius:10px;color:#ffe1a0}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;margin:20px 0}.card{background:#161f2b;border:1px solid #2c394d;border-radius:10px;padding:14px}.card small{display:block;color:#a6b5c8;margin-bottom:8px}.card b{font-size:22px}table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:9px;border-bottom:1px solid #2b3747;white-space:nowrap}th{background:#1b2839}a{color:#96c5ff}.scroll{overflow:auto}svg{width:100%;height:auto;background:#111b29;border-radius:9px}p{line-height:1.55}</style></head><body><h1>V11 — Forward-testing laboratory</h1>'''
+    page='''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="refresh" content="60"><title>V11.1 Forward lab</title><style>body{background:#0b111a;color:#e5edf8;font:15px system-ui;max-width:1250px;margin:32px auto;padding:0 20px}h1{font-size:30px;margin-bottom:4px}h2{font-size:20px;margin-top:30px}.muted{color:#9baac0}.notice{background:#25241e;border:1px solid #6d5935;padding:16px;border-radius:10px;color:#ffe1a0}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;margin:20px 0}.card{background:#161f2b;border:1px solid #2c394d;border-radius:10px;padding:14px}.card small{display:block;color:#a6b5c8;margin-bottom:8px}.card b{font-size:22px}table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:9px;border-bottom:1px solid #2b3747;white-space:nowrap}th{background:#1b2839}a{color:#96c5ff}.scroll{overflow:auto}svg{width:100%;height:auto;background:#111b29;border-radius:9px}p{line-height:1.55}</style></head><body><h1>V11.1 — Forward-testing laboratory</h1>'''
     page+=f'<p class="muted">{esc(s["policy"])} | {esc(s["mode"])} | Last quote: {esc(utc(st.get("last_quote")))}</p><div class="notice">PAPER ONLY. No exchange orders, leverage or real money. {"REPLAY — historical simulation, not forward evidence." if s["mode"]!="FORWARD" else "Fresh observations only after launch; no backfilled trades."} No strategy has proven profitability. Quote-based marks miss unobserved intrapoll movements.</div>'
     page+=f'<div class="cards"><div class="card"><small>Feed status</small><b>{"Fresh quotes" if s["fresh"] else "Stale / waiting"}</b></div><div class="card"><small>Elapsed calendar days</small><b>{elapsed:.1f}</b></div><div class="card"><small>Last daily decision (UTC)</small><b>{esc(utc(s["last_decision"]))}</b></div></div><p>{esc(st.get("last_tick","Starting — no marks yet"))}</p>'
     if st.get('data_errors'): page+='<div class="notice">Data warnings: '+esc(' | '.join(st['data_errors']))+'</div>'
+    page+='<p class="muted">Derivatives source: Coin Metrics community research API (Binance perpetual market observations). New experiment; old V11 database retained. Derivative decisions require a complete vendor-only lookback, so initial warmup can take about 8–9 days.</p>'
     page+='<h2>Independent $1,000 virtual portfolios</h2>'+table(['Portfolio','Equity','Return','Observed drawdown','Closed trades','Wins','Fees','Scored forecasts','Correlation','MAE'],rows)
     pts=[a for a in accounts if a['points']]; colors=['#8ebcff','#65d7ad','#e3b574','#bda2f2','#e38d8d','#b6c1cc','#76d6df','#c4d878']
     if pts:
@@ -368,7 +409,7 @@ def main():
     if os.getenv('ACCEPT_RESEARCH_TERMS')!='yes': raise SystemExit('Review Coinbase/Binance data terms; set ACCEPT_RESEARCH_TERMS=yes for permitted non-commercial research.')
     directory=Path(a.data_dir); directory.mkdir(parents=True,exist_ok=True)
     if os.getenv('RAILWAY_PROJECT_ID') and (not os.getenv('RAILWAY_VOLUME_MOUNT_PATH') or Path(os.getenv('RAILWAY_VOLUME_MOUNT_PATH')).resolve()!=directory.resolve()): raise SystemExit('Attach Railway volume at /data; LAB_DATA_DIR must match the volume mount.')
-    path=directory/'v11.sqlite3'; initialize(path)
+    path=directory/'v11_1_coinmetrics.sqlite3'; initialize(path)
     # Single worker lock survives restarts; OS releases it on exit.
     lock=open(directory/'worker.lock','a+b'); lock.write(b'0'); lock.flush(); lock.seek(0)
     if os.name=='nt':
