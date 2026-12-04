@@ -1,0 +1,27 @@
+test_decisions_once (test_lab.Lab.test_decisions_once) ... ok
+test_derivative_observed_after_decision (test_lab.Lab.test_derivative_observed_after_decision) ... ok
+test_exit_and_no_same_day_reentry (test_lab.Lab.test_exit_and_no_same_day_reentry) ... ok
+test_future_candle_not_used (test_lab.Lab.test_future_candle_not_used) ... ok
+test_gap_not_skipped (test_lab.Lab.test_gap_not_skipped) ... ok
+test_gap_recovered_from_quarters (test_lab.Lab.test_gap_recovered_from_quarters) ... ok
+test_http_auth_and_exports (test_lab.Lab.test_http_auth_and_exports) ... ok
+test_missing_forecast_no_entry (test_lab.Lab.test_missing_forecast_no_entry) ... ok
+test_missing_future_quote_unscored (test_lab.Lab.test_missing_future_quote_unscored) ... ok
+test_no_late_entries (test_lab.Lab.test_no_late_entries) ... ok
+test_outcomes_not_early (test_lab.Lab.test_outcomes_not_early) ... ok
+test_overdue_max_hold (test_lab.Lab.test_overdue_max_hold) ... ok
+test_partial_signals_no_fill (test_lab.Lab.test_partial_signals_no_fill) ... ok
+test_real_seed_features_and_model_freeze (test_lab.Lab.test_real_seed_features_and_model_freeze) ... ok
+test_replay_not_forward (test_lab.Lab.test_replay_not_forward) ... ok
+test_restart_no_reset (test_lab.Lab.test_restart_no_reset) ... ok
+test_seed (test_lab.Lab.test_seed) ... ok
+test_spot_download_completed_only (test_lab.Lab.test_spot_download_completed_only) ... ok
+test_spot_gap_fails_closed (test_lab.Lab.test_spot_gap_fails_closed) ... ok
+test_stale_quotes (test_lab.Lab.test_stale_quotes) ... ok
+test_virtual_sizing_and_fees (test_lab.Lab.test_virtual_sizing_and_fees) ... ok
+test_zero_slope_no_entry (test_lab.Lab.test_zero_slope_no_entry) ... ok
+
+----------------------------------------------------------------------
+Ran 22 tests in 2.769s
+
+OK
